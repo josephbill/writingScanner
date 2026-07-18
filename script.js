@@ -360,7 +360,7 @@ function domReady(fn) {
         const missing = [];
         if (!orderId) missing.push('Order ID');
         if (!orderNumber) missing.push('Order Number');
-        if (!productId) missing.push('Product ID');
+        // if (!productId) missing.push('Product ID');
 
         if (missing.length > 0) {
           playSound('error');

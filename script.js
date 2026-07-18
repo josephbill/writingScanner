@@ -184,6 +184,7 @@ function domReady(fn) {
       ticketCount.classList.remove("hidden");
       
       // Update button state based on scan count
+      processBtn.classList.remove("hidden");
       if (currentScans >= order.quantity) {
         processBtn.disabled = true;
         processBtn.textContent = 'Fully Redeemed';
@@ -352,12 +353,44 @@ function domReady(fn) {
         return;
       }
       
-      // Validate regular tickets
-      if (!isSpecialTicket && (!orderId || !orderNumber || !productId)) {
-        playSound('error');
-        updateStatus('error', 'Invalid ticket format');
-        setTimeout(() => updateStatus('ready', 'Ready to scan'), 2000);
-        return;
+      // Validate regular tickets - show exactly which field(s) failed to
+      // parse ON SCREEN (no devtools access on a phone scanner), including
+      // the raw QR text so a label/format mismatch is visible immediately.
+      if (!isSpecialTicket) {
+        const missing = [];
+        if (!orderId) missing.push('Order ID');
+        if (!orderNumber) missing.push('Order Number');
+        if (!productId) missing.push('Product ID');
+
+        if (missing.length > 0) {
+          playSound('error');
+          updateStatus('error', `Missing: ${missing.join(', ')}`);
+
+          ticketDetails.innerHTML = `
+            <p class="notice warning"><strong>Scan failed - missing field(s):</strong> ${missing.join(', ')}</p>
+            <p><strong>Parsed so far:</strong></p>
+            <ul style="margin:0 0 8px 16px; padding:0;">
+              <li>Order ID: ${orderId || '<em>not found</em>'}</li>
+              <li>Order Number: ${orderNumber || '<em>not found</em>'}</li>
+              <li>First Name: ${firstName || '<em>not found</em>'}</li>
+              <li>Last Name: ${lastname || '<em>not found</em>'}</li>
+              <li>Quantity: ${quantity}</li>
+              <li>Product Title: ${prod_title || '<em>not found</em>'}</li>
+              <li>Product ID: ${productId || '<em>not found</em>'}</li>
+              <li>Seats: ${seats}</li>
+              <li>Ticket: ${ticket}</li>
+            </ul>
+            <p><strong>Raw QR text:</strong></p>
+            <pre style="white-space: pre-wrap; word-break: break-word; background:#f4f4f4; padding:8px; border-radius:4px; font-size:12px;">${decodeText.replace(/</g, '&lt;')}</pre>
+          `;
+
+          // Show the panel but hide the fulfill button - there's nothing
+          // valid to process, only the diagnostic info and a way to dismiss.
+          ticketCount.classList.add("hidden");
+          processBtn.classList.add("hidden");
+          currentTicket.classList.remove("hidden");
+          return;
+        }
       }
       
       updateStatus('scanned', 'Ticket scanned');

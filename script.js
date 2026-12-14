@@ -29,6 +29,56 @@ function domReady(fn) {
     let scannedTickets = JSON.parse(localStorage.getItem("scannedTickets")) || [];
     // Shared list of special ticket order numbers (lowercase)
     const SPECIAL_TICKETS = ['complimentary', 'mpesa', 'sponsors', 'sfa-c'];
+    // Backend that keeps the shared check-in count for every scanner device
+    const API_BASE = 'https://adverteyez.onrender.com';
+    const COUNT_LOOKUP_TIMEOUT_MS = 8000;
+    let lookupInFlight = false;
+    let checkInInFlight = false;
+    let lastLookup = { text: '', time: 0 };
+
+    function escapeHtml(value) {
+      return String(value == null ? '' : value)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    function isSpecialOrder(orderNumber) {
+      return !!orderNumber && SPECIAL_TICKETS.includes(orderNumber.toLowerCase());
+    }
+
+    // Same keys the scanner has always used for its local history
+    function getTrackingKey(order) {
+      return isSpecialOrder(order.order_number)
+        ? `${order.first_name}_${order.order_number}`
+        : order.order_number;
+    }
+
+    // Check-ins this device knows about (used only when the server can't be reached)
+    function getLocalScanCount(order) {
+      const orderData = getScansByOrderNumber().get(getTrackingKey(order));
+      if (!orderData) return 0;
+      return Math.max(orderData.scans.length, orderData.order.scannedCount || 0);
+    }
+
+    // Shared count across all devices. Resolves to a number, or null when the
+    // server can't be reached in time (the caller then uses this device's count).
+    function fetchServerCount(order) {
+      const params = new URLSearchParams({
+        order_number: order.order_number,
+        first_name: order.client_name,
+        prod_title: order.prod_title
+      });
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), COUNT_LOOKUP_TIMEOUT_MS) : null;
+      return fetch(`${API_BASE}/order_attendance?${params.toString()}`, controller ? { signal: controller.signal } : {})
+        .then(response => response.ok ? response.json() : null)
+        .then(data => (data && data.success && typeof data.checked_in === 'number') ? data.checked_in : null)
+        .catch(() => null)
+        .finally(() => { if (timer) clearTimeout(timer); });
+    }
   
     // Enhanced scan grouping with special ticket handling
     function getScansByOrderNumber() {
@@ -80,14 +130,15 @@ function domReady(fn) {
         .slice(0, 5) // Get top 5
         .map(orderData => ({
           ...orderData.order,
-          scannedCount: orderData.scans.length,
+          // the latest scan record carries the shared (all devices) count
+          scannedCount: Math.max(orderData.scans.length, orderData.order.scannedCount || 0),
           quantity: orderData.quantity
         }));
       
       scanHistory.innerHTML = recentOrders.map(order => `
         <div class="scan-item ${order.status}">
           <span class="order-number">${order.order_number}</span>
-          <span class="name">${order.first_name}</span>
+          <span class="name">${escapeHtml(order.client_name || order.first_name)}</span>
           <span class="product">${order.prod_title}</span>
           <span class="status">${order.status}</span>
           <span class="count">${order.scannedCount || 1}/${order.quantity}</span>
@@ -110,6 +161,7 @@ function domReady(fn) {
         return (
           scan.order_number.toLowerCase().includes(searchTerm) ||
           (scan.first_name && scan.first_name.toLowerCase().includes(searchTerm)) ||
+          (scan.client_name && scan.client_name.toLowerCase().includes(searchTerm)) ||
           (scan.prod_title && scan.prod_title.toLowerCase().includes(searchTerm)) ||
           (scan.status && scan.status.toLowerCase().includes(searchTerm)));
       });
@@ -131,7 +183,7 @@ function domReady(fn) {
         return `
           <div class="scan-item ${ticket.status}">
             <span class="order-number">${highlight(ticket.order_number, 'order_number')}</span>
-            <span class="name">${highlight(ticket.first_name, 'first_name')}</span>
+            <span class="name">${highlight(escapeHtml(ticket.client_name || ticket.first_name), 'first_name')}</span>
             <span class="product">${highlight(ticket.prod_title, 'prod_title')}</span>
             <span class="status">${highlight(ticket.status, 'status')}</span>
             <span class="count">${ticket.scannedCount || 1}/${ticket.quantity}</span>
@@ -147,31 +199,24 @@ function domReady(fn) {
   
     // Enhanced ticket info display with quantity tracking
     function showTicketInfo(order) {
-      const isSpecialTicket = order.order_number && SPECIAL_TICKETS.includes(order.order_number.toLowerCase());
-      const trackingKey = isSpecialTicket 
-        ? `${order.first_name}_${order.order_number}`
-        : order.order_number;
-      
-      const ordersMap = getScansByOrderNumber();
-      const orderData = ordersMap.get(trackingKey);
-      
       // Set default quantity if not provided
       order.quantity = order.quantity || 1;
       
-      // Update counts based on existing scans
-      const currentScans = orderData ? orderData.scans.length : 0;
-      order.scannedCount = currentScans;
-      order.status = (orderData && orderData.fulfilled) ? 'fulfilled' : 'unfulfilled';
+      // Count comes from the server (all devices); falls back to this device
+      const currentScans = order.scannedCount || 0;
+      order.status = currentScans > 0 ? 'fulfilled' : 'unfulfilled';
       
       currentOrder = order;
       ticketDetails.innerHTML = `
         <p><strong>Order:</strong> ${order.order_number}</p>
-        ${isSpecialTicket ? `<p><strong>Guest:</strong> ${order.first_name}</p>` : ''}
-        <p><strong>Product:</strong> ${order.prod_title}</p>
+        <p><strong>Client name:</strong> ${escapeHtml(order.client_name || order.first_name)}</p>
+        <p><strong>Product:</strong> ${escapeHtml(order.prod_title)}</p>
         <p><strong>Quantity:</strong> ${order.quantity}</p>
         <p><strong>Scanned:</strong> ${currentScans}/${order.quantity}</p>
         <p><strong>Status:</strong> <span class="status-${order.status.toLowerCase()}">${order.status}</span></p>
         <p><strong>Seats:</strong> ${order.seats} / ${order.ticket}</p>
+        ${order.countSource === 'local' ?
+         '<p class="notice warning">Offline: count is from this device only.</p>' : ''}
         ${currentScans >= order.quantity ? 
          '<p class="notice warning">This ticket is fully redeemed.</p>' : 
          order.status === 'fulfilled' ? 
@@ -224,36 +269,32 @@ function domReady(fn) {
   
     // Enhanced scan processing with quantity validation
     function processTicket() {
-      if (!currentOrder) return;
+      if (!currentOrder || checkInInFlight) return;
       
-      const isSpecialTicket = currentOrder.order_number && SPECIAL_TICKETS.includes(currentOrder.order_number.toLowerCase());
-      const trackingKey = isSpecialTicket 
-        ? `${currentOrder.first_name}_${currentOrder.order_number}`
-        : currentOrder.order_number;
-      
-      const ordersMap = getScansByOrderNumber();
-      const orderData = ordersMap.get(trackingKey);
-      const currentScans = orderData ? orderData.scans.length : 0;
+      const order = currentOrder;
+      const isSpecialTicket = isSpecialOrder(order.order_number);
+      const currentScans = order.scannedCount || 0;
       
       // Validate against quantity
-      if (currentScans >= currentOrder.quantity) {
+      if (currentScans >= order.quantity) {
         playSound('error');
-        updateStatus('error', `Maximum scans (${currentOrder.quantity}) reached`);
+        updateStatus('error', `Maximum scans (${order.quantity}) reached`);
         return;
       }
       
       updateStatus('processing', 'Processing...');
+      checkInInFlight = true;
+      processBtn.disabled = true;
       
-      // Unified processing for all ticket types
-      const processScan = () => {
-        const isAlreadyFulfilled = currentOrder.status === 'fulfilled';
+      // Save the check-in to this device's history and update the screen
+      const recordScan = (newCount, action, note) => {
         const scanRecord = {
-          ...currentOrder,
+          ...order,
           status: 'fulfilled',
-          scannedCount: currentScans + 1,
+          scannedCount: newCount,
           timestamp: new Date().toISOString(),
-          action: isAlreadyFulfilled ? 'attendance' : 'fulfillment',
-          quantity: currentOrder.quantity || 1
+          action: action,
+          quantity: order.quantity || 1
         };
         
         // Add to scan history
@@ -261,17 +302,18 @@ function domReady(fn) {
         localStorage.setItem("scannedTickets", JSON.stringify(scannedTickets));
         
         playSound('success');
+        order.scannedCount = newCount;
         
-        // Update display counts
-        const newCount = currentScans + 1;
-        const remaining = currentOrder.quantity - newCount;
+        const remaining = order.quantity - newCount;
+        const suffix = note ? ` (${note})` : '';
         
         if (remaining > 0) {
-          updateStatus('success', `Accepted (${newCount}/${currentOrder.quantity})`);
-          showTicketInfo(currentOrder);
+          updateStatus('success', `Accepted (${newCount}/${order.quantity})${suffix}`);
+          showTicketInfo(order);
         } else {
-          updateStatus('success', 'Fully redeemed!');
+          updateStatus('success', `Fully redeemed!${suffix}`);
           setTimeout(() => {
+            if (currentOrder !== order) return; // a new ticket was scanned meanwhile
             currentTicket.classList.add("hidden");
             updateStatus('ready', 'Ready to scan next ticket');
           }, 1500);
@@ -280,43 +322,74 @@ function domReady(fn) {
         updateScanHistory();
       };
       
-      // Special tickets don't need API calls
-      if (isSpecialTicket) {
-        processScan();
-        return;
-      }
+      const nextAction = currentScans > 0 ? 'attendance' : 'fulfillment';
+      const payload = {
+        order_id: order.order_id,
+        first_name: order.client_name,
+        order_number: order.order_number,
+        quantity: order.quantity,
+        prod_title: order.prod_title,
+        status: "fulfilled"
+      };
       
-      // Normal tickets use API
-      const isAlreadyFulfilled = currentOrder.status === 'fulfilled';
-      const endpoint = isAlreadyFulfilled ? 
-        'https://adverteyez.onrender.com/create_ticket_attendance' : 
-        'https://adverteyez.onrender.com/fulfill_order';
+      // Old flow, used only if the server doesn't have /check_in yet
+      const legacyCheckIn = () => {
+        if (isSpecialTicket) return Promise.resolve();
+        const endpoint = nextAction === 'attendance' ?
+          `${API_BASE}/create_ticket_attendance` :
+          `${API_BASE}/fulfill_order`;
+        return fetch(endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        })
+        .then(response => response.json())
+        .then(data => {
+          if (!(data.success || (data.details && data.details.fulfillment))) {
+            throw new Error(data.message || 'Processing failed');
+          }
+        });
+      };
       
-      fetch(endpoint, {
+      fetch(`${API_BASE}/check_in`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ 
-          order_id: currentOrder.order_id,
-          first_name: `${currentOrder.first_name} ${currentOrder.lastname}`,
-          order_number: currentOrder.order_number,
-          quantity: currentOrder.quantity,
-          prod_title: currentOrder.prod_title,
-          status: "fulfilled"
-        })
+        body: JSON.stringify(payload)
       })
-      .then(response => response.json())
-      .then(data => {
-        if (data.success || (data.details && data.details.fulfillment)) {
-          processScan();
-        } else {
-          throw new Error(data.message || 'Processing failed');
+      .then(response => response.json()
+        .catch(() => ({}))
+        .then(data => ({ httpStatus: response.status, data })))
+      .then(({ httpStatus, data }) => {
+        if (data.success) {
+          recordScan(data.checked_in, data.action || nextAction, '');
+          return;
         }
+        if (httpStatus === 409) {
+          // Another device already used the remaining places
+          playSound('error');
+          order.scannedCount = data.checked_in;
+          updateStatus('error', data.message || `Ticket already redeemed ${order.quantity}/${order.quantity} times`);
+          showTicketInfo(order);
+          return;
+        }
+        if (httpStatus === 404 && data.success === undefined) {
+          return legacyCheckIn().then(() => recordScan(currentScans + 1, nextAction, 'count on this device only'));
+        }
+        throw new Error(data.message || 'Processing failed');
       })
       .catch(error => {
+        // Special tickets never needed the network: keep working offline
+        if (isSpecialTicket && error instanceof TypeError) {
+          recordScan(currentScans + 1, nextAction, 'offline, this device only');
+          return;
+        }
         playSound('error');
         console.error("Request failed:", error);
         updateStatus('error', error.message || "Network error");
-        showTicketInfo(currentOrder);
+        showTicketInfo(order);
+      })
+      .finally(() => {
+        checkInInFlight = false;
       });
     }
   
@@ -330,13 +403,19 @@ function domReady(fn) {
     function onScanSuccess(decodeText, decodeResult) {
       console.log("QR code data:", decodeText, decodeResult);
       
+      // The camera keeps reading the same QR: ignore it while a check-in or
+      // lookup is running, and don't look the same code up again for 3s
+      if (checkInInFlight || lookupInFlight) return;
+      if (decodeText === lastLookup.text && Date.now() - lastLookup.time < 3000) return;
+      
       // Parse QR code data
       const orderId = decodeText.match(/Order ID:\s*(\d+)/)?.[1];
       const orderNumber = decodeText.match(/Order Number:\s*([A-Za-z0-9_\-]+)/)?.[1];
-      const firstName = decodeText.match(/First Name:\s*([a-zA-Z\s]+)/)?.[1];
-      const lastname = decodeText.match(/Last Name:\s*([a-zA-Z\s]+)/)?.[1];
+      // Name and title fields end at the line break (the QR lists one field per line)
+      const firstName = decodeText.match(/First Name:[ \t]*([^\r\n]+)/)?.[1]?.trim();
+      const lastname = decodeText.match(/Last Name:[ \t]*([^\r\n]+)/)?.[1]?.trim();
       const quantity = parseInt(decodeText.match(/Quantity:\s*(\d+)/)?.[1]) || 1;
-      const prod_title = decodeText.match(/Product Title:\s*([a-zA-Z0-9\s\-]+)/)?.[1];
+      const prod_title = decodeText.match(/Product Title:[ \t]*([^\r\n]+)/)?.[1]?.trim();
       const productId = decodeText.match(/Product ID:\s*(\d+)/)?.[1];
       const seats = decodeText.match(/Seats:\s*([^\n]+)/)?.[1] || 'N/A';
       const ticket = decodeText.match(/Ticket:\s*([^\n]+)/)?.[1] || 'N/A';
@@ -393,41 +472,45 @@ function domReady(fn) {
         }
       }
       
-      updateStatus('scanned', 'Ticket scanned');
-      
-      // Create tracking key
-      const trackingKey = isSpecialTicket 
-        ? `${firstName}_${orderNumber}`
-        : orderNumber;
-      
-      const ordersMap = getScansByOrderNumber();
-      const orderData = ordersMap.get(trackingKey);
-      const currentScans = orderData ? orderData.scans.length : 0;
-      
       // Create order object
       const order = {
         order_id: orderId || 'N/A',
         order_number: orderNumber,
         first_name: firstName || 'Guest',
         lastname: lastname || '',
+        client_name: [firstName || 'Guest', lastname].filter(Boolean).join(' '),
         quantity: quantity,
         prod_title: prod_title || (isSpecialTicket ? 'Special Ticket' : 'Unknown'),
         product_id: productId || 'N/A',
         seats: seats,
         ticket: ticket,
         status: isSpecialTicket ? 'fulfilled' : 'unfulfilled',
-        scannedCount: currentScans
+        scannedCount: 0
       };
       
-      // Check if already fully redeemed
-      if (currentScans >= quantity) {
-        playSound('error');
-        updateStatus('error', `Ticket already redeemed ${quantity}/${quantity} times`);
-        setTimeout(() => updateStatus('ready', 'Ready to scan'), 2000);
-        return;
-      }
+      updateStatus('processing', 'Checking ticket...');
+      lookupInFlight = true;
       
-      showTicketInfo(order);
+      fetchServerCount(order).then(serverCount => {
+        lookupInFlight = false;
+        lastLookup = { text: decodeText, time: Date.now() };
+        
+        const currentScans = serverCount !== null ? serverCount : getLocalScanCount(order);
+        order.scannedCount = currentScans;
+        order.countSource = serverCount !== null ? 'server' : 'local';
+        
+        // Check if already fully redeemed
+        if (currentScans >= quantity) {
+          playSound('error');
+          currentTicket.classList.add("hidden"); // don't leave an older ticket on screen
+          updateStatus('error', `Ticket already redeemed ${quantity}/${quantity} times`);
+          setTimeout(() => updateStatus('ready', 'Ready to scan'), 2000);
+          return;
+        }
+        
+        updateStatus('scanned', 'Ticket scanned');
+        showTicketInfo(order);
+      });
     }
   
     // Event listeners
